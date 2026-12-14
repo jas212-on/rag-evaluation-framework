@@ -1,0 +1,14 @@
+# Shared dependencies for rag_pipeline + rag_evaluation
+
+# RAG pipeline
+langchain
+langchain-community
+langchain-text-splitters
+langchain-google-genai
+langchain-pinecone
+langgraph
+pinecone
+
+# Shared / evaluation
+python-dotenv
+pydantic
