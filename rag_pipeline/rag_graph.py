@@ -1,11 +1,15 @@
 from typing import TypedDict, List, Union
 from langchain_core.documents import Document
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_pinecone import PineconeVectorStore
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langgraph.graph import StateGraph, END
-from config import PINECONE_INDEX_NAME, EMBEDDING_MODEL, GEMINI_MODEL, TOP_K
+from config import GEMINI_MODEL, COMPRESS_SENTENCES, COMPRESS_MODE
 from prompts import RAG_GENERATION_PROMPT
+from retrieval import (
+    retrieve as retrieve_documents,
+    rerank as rerank_documents,
+    compress as compress_documents,
+    compress_llm,
+)
 
 def _extract_text(content: Union[str, List]) -> str:
     if isinstance(content, list):
@@ -20,17 +24,36 @@ def _extract_text(content: Union[str, List]) -> str:
 
 class GraphState(TypedDict):
     question: str
+    candidates: List[Document]
     documents: List[Document]
     generation: str
 
 llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL, temperature=0)
-embeddings = GoogleGenerativeAIEmbeddings(model=EMBEDDING_MODEL)
-vectorstore = PineconeVectorStore(index_name=PINECONE_INDEX_NAME, embedding=embeddings)
-retriever = vectorstore.as_retriever(search_kwargs={"k": TOP_K})
 
-def retrieve(state: GraphState):
-    docs = retriever.invoke(state["question"])
-    return {"documents": docs}
+def retrieve_node(state: GraphState):
+    return {"candidates": retrieve_documents(state["question"])}
+
+def rerank_node(state: GraphState):
+    return {
+        "documents": rerank_documents(
+            state["question"], state.get("candidates", [])
+        )
+    }
+
+def compress_node(state: GraphState):
+    if not COMPRESS_SENTENCES:
+        return {"documents": state.get("documents", [])}
+    if COMPRESS_MODE.lower() == "llm":
+        return {
+            "documents": compress_llm(
+                state["question"], state.get("documents", []), llm
+            )
+        }
+    return {
+        "documents": compress_documents(
+            state["question"], state.get("documents", [])
+        )
+    }
 
 def generate(state: GraphState):
     context = "\n\n".join([d.page_content for d in state["documents"]])
@@ -41,17 +64,26 @@ def generate(state: GraphState):
     return {"generation": _extract_text(generation.content)}
 
 workflow = StateGraph(GraphState)
-workflow.add_node("retrieve", retrieve)
+workflow.add_node("retrieve", retrieve_node)
+workflow.add_node("rerank", rerank_node)
+workflow.add_node("compress", compress_node)
 workflow.add_node("generate", generate)
 
 workflow.set_entry_point("retrieve")
-workflow.add_edge("retrieve", "generate")
+workflow.add_edge("retrieve", "rerank")
+workflow.add_edge("rerank", "compress")
+workflow.add_edge("compress", "generate")
 workflow.add_edge("generate", END)
 
 app = workflow.compile()
 
 def run_with_context(question: str):
-    result = app.invoke({"question": question, "documents": [], "generation": ""})
+    result = app.invoke({
+        "question": question,
+        "candidates": [],
+        "documents": [],
+        "generation": "",
+    })
     documents = result.get("documents", [])
     return {
         "question": question,

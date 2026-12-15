@@ -8,6 +8,7 @@ langchain-google-genai
 langchain-pinecone
 langgraph
 pinecone
+sentence-transformers
 
 # Shared / evaluation
 python-dotenv

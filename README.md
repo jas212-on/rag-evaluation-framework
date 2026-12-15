@@ -71,13 +71,18 @@ lets you score saved outputs offline.
 ```
 docs/*.pdf
    -> load (PyPDFLoader / TextLoader)
+   -> clean (drop repeated headers/footers, page numbers; CLEAN_DOCS)
    -> split into chunks (RecursiveCharacterTextSplitter, CHUNK_SIZE / CHUNK_OVERLAP)
-   -> embed (gemini-embedding-001)
+   -> embed (EMBEDDING_PROVIDER; local bge-base-en-v1.5 by default)
    -> upsert into Pinecone (cosine, serverless)
 ```
 
-`rag_pipeline/ingest.py` recreates the Pinecone index on every run, waits until it is ready, then
-uploads the chunks. The current evaluation document is
+`rag_pipeline/ingest.py` recreates the Pinecone index on every run (its dimension follows
+`EMBEDDING_DIM`, which defaults per provider), waits until it is ready, then uploads the chunks in
+batches (`INGEST_BATCH_SIZE` / `INGEST_DELAY`). Embeddings default to a local Hugging Face model
+(`EMBEDDING_PROVIDER=local`), so ingestion needs no external quota; set `EMBEDDING_PROVIDER=gemini`
+or `pinecone` to use a hosted embedder instead (re-ingest after switching, since the dimension
+changes). The current evaluation document is
 `rag_pipeline/docs/ISOC-History-of-the-Internet_1997.pdf`.
 
 ### 2. Query / Generation
@@ -85,13 +90,19 @@ uploads the chunks. The current evaluation document is
 ```
 question
    -> embed question (same embedding model)
-   -> retrieve top-K chunks from Pinecone (TOP_K)
-   -> prompt Gemini with context + question
+   -> retrieve RETRIEVE_K candidates from Pinecone (wide recall)
+   -> cross-encoder rerank -> RERANK_K chunks
+      (+ RERANK_DENSE_KEEP dense leaders kept as a recall safety net)
+   -> context compression (COMPRESS_MODE):
+        rerank = local cross-encoder keeps top COMPRESS_TOP_N sentences
+        llm    = Gemini extracts only the sentences needed to answer
+   -> prompt Gemini with compressed context + question
    -> answer (in the language of the question)
 ```
 
-Implemented as a small LangGraph state graph in `rag_pipeline/rag_graph.py`
-(`retrieve -> generate`). `run_with_context()` returns the full triple used for evaluation:
+Implemented as a LangGraph state graph in `rag_pipeline/rag_graph.py`
+(`retrieve -> rerank -> compress -> generate`). `run_with_context()` returns the full triple used
+for evaluation; `contexts` are exactly the compressed sentences that were sent to the generator:
 
 ```python
 {
@@ -152,9 +163,11 @@ sequential with a delay and 429 backoff to stay within free-tier rate limits.
 │   └── results/                    # eval_<timestamp>.csv score reports
 ├── rag_pipeline/
 │   ├── config.py                   # env-driven configuration
-│   ├── prompts.py                  # RAG generation prompt
-│   ├── ingest.py                   # chunk + embed + upsert to Pinecone
-│   ├── rag_graph.py                # LangGraph retrieve -> generate pipeline
+│   ├── prompts.py                  # RAG generation + compression prompts
+│   ├── clean.py                    # PDF text cleanup (headers, page numbers)
+│   ├── ingest.py                   # clean + chunk + embed + upsert to Pinecone
+│   ├── retrieval.py                # retrieve -> cross-encoder rerank -> compress
+│   ├── rag_graph.py                # LangGraph retrieve -> rerank -> compress -> generate
 │   ├── rag_adapter.py              # exposes query(question) for the evaluator
 │   ├── main.py                     # CLI (--ingest / --query)
 │   └── docs/                       # source documents
@@ -179,11 +192,27 @@ PINECONE_API_KEY=...
 PINECONE_INDEX_NAME=ragas
 PINECONE_CLOUD=aws
 PINECONE_REGION=us-east-1
-EMBEDDING_MODEL=gemini-embedding-001
+EMBEDDING_PROVIDER=local          # local | pinecone | gemini
+LOCAL_EMBEDDING_MODEL=BAAI/bge-base-en-v1.5
+# EMBEDDING_DIM=768               # defaults: local=768, pinecone=1024, gemini=3072
 GEMINI_MODEL=gemini-2.5-flash
-CHUNK_SIZE=1000
-CHUNK_OVERLAP=200
-TOP_K=5
+CHUNK_SIZE=500
+CHUNK_OVERLAP=50
+CLEAN_DOCS=true
+
+RETRIEVE_K=12
+RERANK_K=4
+RERANK_DENSE_KEEP=2
+RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2
+
+COMPRESS_SENTENCES=true
+COMPRESS_MODE=llm          # or "rerank" for a local-only compressor
+COMPRESS_TOP_N=8
+COMPRESS_MIN_SCORE=-100
+COMPRESS_NEIGHBORS=1
+
+INGEST_BATCH_SIZE=8
+INGEST_DELAY=6
 ```
 
 Optional evaluation settings (defaults shown): `EVAL_PROVIDER=google`, `EVAL_MODEL=gemini-2.5-flash`,
@@ -218,8 +247,13 @@ average summary.
 - **Reference-free:** no golden answers are required; the pipeline supplies the context and answer.
 - **Language:** answers mirror the language of the question, even when the retrieved context is in
   another language (enforced in `rag_pipeline/prompts.py`).
-- **Context Relevance is naturally low** when `TOP_K` is large: the paper's formula divides by
-  *all* retrieved sentences, so redundant chunks heavily penalize the score (see
+- **Context Relevance depends heavily on context size.** The paper's formula divides by *all*
+  context sentences, so wide retrieval penalizes the score. This pipeline addresses it with
+  cross-encoder reranking plus context compression (`COMPRESS_MODE`). Measured on 16 questions:
+  baseline 0.046, cross-encoder compression 0.116, LLM compression 0.906 (see
   [`Observations.MD`](./Observations.MD)).
+- **`COMPRESS_MODE=llm`** adds one Gemini call per query but returns only the sentences needed to
+  answer the question, which is exactly what the generator sees and the evaluator scores. Use
+  `COMPRESS_MODE=rerank` for a local-only alternative with no extra API calls.
 - **Rate limits:** the free Gemini tier allows 15 requests/minute. The evaluator runs sequentially
   with a delay and exponential backoff on 429 responses.

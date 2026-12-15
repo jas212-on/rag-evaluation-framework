@@ -11,3 +11,10 @@ RAG_GENERATION_PROMPT = ChatPromptTemplate.from_messages([
                "Context:\n{context}"),
     ("human", "Question:\n{question}")
 ])
+
+CONTEXT_COMPRESSION_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", "Extract only the sentences from the context that are needed to answer "
+               "the question. Copy them verbatim, without rewriting or summarizing. "
+               "Return an empty list if none of the sentences are relevant."),
+    ("human", "question: {question}\ncontext:\n{context}")
+])
